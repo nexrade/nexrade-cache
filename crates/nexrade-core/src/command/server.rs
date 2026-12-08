@@ -220,11 +220,13 @@ pub async fn cmd_info(db: &Db, args: &[Resp]) -> Result<Resp> {
         let rss = crate::resource::resident_set_size();
         info.push_str(&format!("used_memory_rss:{}\r\n", rss));
         // Fragmentation ratio = RSS / live dataset bytes, same definition
-        // Redis uses. Falls back to 1.0 when either side is unavailable
-        // (e.g. unsupported platform, or an empty dataset) rather than
-        // reporting a misleading 0.
-        let frag_ratio = if mem > 0 && rss > 0 {
-            rss as f64 / mem as f64
+        // Redis uses. The denominator is floored at 1 byte: after churn
+        // (dataset expired, pages retained) the ratio should scream
+        // instead of reading a misleading 1.0 — `mem_fragmentation_bytes`
+        // carries the exact delta. RSS of 0 means "unreadable platform"
+        // and reports 1.0 as unknown.
+        let frag_ratio = if rss > 0 {
+            rss as f64 / mem.max(1) as f64
         } else {
             1.0
         };
@@ -1672,9 +1674,21 @@ pub async fn cmd_memory(db: &Db, args: &[Resp], db_index: usize) -> Result<Resp>
         "STATS" => Ok(memory_stats(db)),
         "DOCTOR" => Ok(memory_doctor(db)),
         "PURGE" => {
-            // We don't have an explicit allocator that can release pages back
-            // to the OS, but we can drop free lists / defragment. Without
-            // jemalloc stats this is a no-op, so we just report a status.
+            // 1.4.8: actually release free pages back to the OS when the
+            // binary installed the allocator-matching hook (mimalloc
+            // `mi_collect` / jemalloc arena purge — the same mechanism
+            // Redis's MEMORY PURGE uses). Without a hook (library/wasm
+            // embeds) this stays a no-op but keeps the Redis-compatible
+            // `+OK` reply.
+            match crate::alloc_purge::allocator_purge() {
+                Some(true) => tracing::debug!("MEMORY PURGE: purge ran on the client thread"),
+                Some(false) => tracing::debug!("MEMORY PURGE: allocator purge failed"),
+                None => tracing::debug!("MEMORY PURGE: no allocator hook installed; no-op"),
+            }
+            // The allocator only reclaims the calling thread's heap, so
+            // flag every other connection thread to run the purge on its
+            // own thread (see `alloc_purge::request_purge_on_threads`).
+            crate::alloc_purge::request_purge_on_threads();
             Ok(Resp::SimpleString("OK".to_string()))
         }
         "MALLOC-STATS" => Ok(Resp::bulk_str(
@@ -1686,7 +1700,9 @@ pub async fn cmd_memory(db: &Db, args: &[Resp], db_index: usize) -> Result<Resp>
             ),
             Resp::bulk_str("MEMORY STATS                         -- Show memory usage statistics"),
             Resp::bulk_str("MEMORY DOCTOR                        -- Output memory problems report"),
-            Resp::bulk_str("MEMORY PURGE                         -- Try to free memory"),
+            Resp::bulk_str(
+                "MEMORY PURGE                         -- Release free allocator pages to the OS",
+            ),
             Resp::bulk_str(
                 "MEMORY MALLOC-STATS                  -- Show allocator statistics (if available)",
             ),
@@ -1730,8 +1746,10 @@ fn memory_stats(db: &Db) -> Resp {
     // (unsupported platform) so the field is never a misleading 0.
     let resident = if rss > 0 { rss } else { live };
     let frag_bytes = resident.saturating_sub(live);
-    let frag_ratio = if live > 0 && rss > 0 {
-        rss as f64 / live as f64
+    // Same floored denominator as INFO's `mem_fragmentation_ratio`:
+    // an empty-but-fat process reports a loud ratio, not 1.0.
+    let frag_ratio = if rss > 0 {
+        rss as f64 / live.max(1) as f64
     } else {
         1.0
     };

@@ -80,9 +80,17 @@ config = { workspace = true }
 # promptly, keeping RSS near the live dataset.
 [target.'cfg(all(not(windows), not(target_arch = "wasm32")))'.dependencies]
 tikv-jemallocator = "0.6"
+# Raw `mallctl` access for the 1.4.8 churn-reclaim purge hook
+# (`arena.<i>.purge`, same walk Redis's MEMORY PURGE performs). Pure Rust
+# bindings over the jemalloc already linked by the allocator above.
+tikv-jemalloc-sys = "0.6"
+libc = "0.2"
 
 [target.'cfg(all(windows, not(target_arch = "wasm32")))'.dependencies]
 mimalloc = "0.1"
+# `mi_collect` (the purge entry point) lives behind the `extended`
+# bindings feature; the compiled mimalloc library itself is unchanged.
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

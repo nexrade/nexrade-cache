@@ -682,6 +682,30 @@ async fn run_tls_accept_loop(
 }
 
 /// Background periodic tasks.
+///
+/// Minimum spacing between RSS/live warning log lines (see the 1-second
+/// block).
+const AUTO_RSS_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Minimum spacing between epoch bumps toward connection threads (see the
+/// drain purge block): a busy writer's purge walks its worker's whole
+/// heap, so a 6 s drain must flag it a handful of times, not once per
+/// drain tick.
+const AUTO_EPOCH_BUMP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Minimum spacing between the *info* log lines for drain-tick purges (see
+/// the expiry block): a permanently-churning workload (constant short-TTL
+/// writes) purges on every drain tick, which must not translate into log
+/// spam. The purges themselves are gated by [`AUTO_PURGE_MIN_EXPIRED`],
+/// not by time.
+const AUTO_PURGE_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Expiry-drain size that qualifies a tick to purge. The adaptive drain
+/// frees tens of thousands of keys per tick during a burst's expiry;
+/// requiring a real batch keeps the few-keys/tick stragglers (steady-state
+/// TTL turnover) from paying a sweep on every tick.
+const AUTO_PURGE_MIN_EXPIRED: usize = 1000;
+
 async fn run_background_tasks(
     db: Db,
     hz: u32,
@@ -692,6 +716,13 @@ async fn run_background_tasks(
     let mut ticker = time::interval(interval);
     // Tracks how many ticks have elapsed (used for 1-second AOF fsync).
     let mut ticks: u64 = 0;
+    // Spacing state for the drain-tick purge *log* lines and the RSS
+    // warning (the purges themselves are not time-gated).
+    let mut last_auto_purge: Option<std::time::Instant> = None;
+    let mut last_rss_warn: Option<std::time::Instant> = None;
+    // Spacing for epoch bumps toward connection threads (see the drain
+    // purge block).
+    let mut last_epoch_bump: Option<std::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -714,6 +745,26 @@ async fn run_background_tasks(
             db.stats
                 .ops_per_sec
                 .store(current.saturating_sub(prev), Ordering::Relaxed);
+
+            // 1.4.8: RSS/live warning (spaced 60 s). Retained pages that no
+            // drain tick could release — e.g. churn freed on a client
+            // thread that then disconnected — surface here for an operator
+            // instead of failing silently while INFO shows a flat ratio.
+            if last_rss_warn.is_none_or(|t| t.elapsed() >= AUTO_RSS_WARN_INTERVAL) {
+                let rss = nexrade_core::resource::resident_set_size();
+                let live = db.store.estimated_memory_bytes();
+                if nexrade_core::alloc_purge::should_auto_purge(rss, live) {
+                    last_rss_warn = Some(std::time::Instant::now());
+                    warn!(
+                        "RSS {} MB is ≥{}× the live dataset ({} MB, {} MB retained); \
+                         MEMORY PURGE can release free pages",
+                        rss / 1048576,
+                        nexrade_core::alloc_purge::AUTO_PURGE_MIN_RATIO,
+                        live / 1048576,
+                        rss.saturating_sub(live) / 1048576
+                    );
+                }
+            }
         }
 
         // Snapshot all config values we need this tick in a single lock acquisition.
@@ -740,9 +791,10 @@ async fn run_background_tasks(
                 None => continue,
             };
             let expired = db.store.active_expire_cycle();
+            let freed = expired.len();
             db.stats
                 .expired_keys
-                .fetch_add(expired.len() as u64, Ordering::Relaxed);
+                .fetch_add(freed as u64, Ordering::Relaxed);
             if !expired.is_empty() && db.notify_flags.load().0 != 0 {
                 use nexrade_core::notify::NotifyFlags;
                 let flags = db.notify_flags.load();
@@ -750,6 +802,42 @@ async fn run_background_tasks(
                     for (db_idx, key) in expired {
                         db.notify_keyspace_event(db_idx, "expired", &key);
                     }
+                }
+            }
+
+            // 1.4.8: churn reclaim. A write-then-delete burst (short TTLs,
+            // expiry storms) leaves the dataset empty while the allocator
+            // retains the pages — measured 176 MB RSS at used_memory=0
+            // after 5×200k short-TTL rounds. mimalloc only releases pages
+            // collected by the *freer's* thread (verified: the freeing
+            // thread's `mi_collect` reclaims 100%, a bystander thread's
+            // ~0), and the adaptive drain frees ~3.4k keys per tick — so
+            // the purge runs on *every* drain tick, in the same iteration
+            // as the frees above (no await in between to let the task
+            // hop to another worker). The `freed` threshold keeps
+            // straggler expiry from paying a sweep; a trickle of
+            // expiries (steady-state TTL turnover) never qualifies and
+            // stays a manual `MEMORY PURGE` concern. Connection threads
+            // are flagged too — on their worker the purge also frees
+            // owner-thread retired pages.
+            if freed >= AUTO_PURGE_MIN_EXPIRED {
+                let _ = nexrade_core::alloc_purge::allocator_purge();
+                // Flag connection threads at most once per second — their
+                // purge walks whatever heap their worker owns, which for a
+                // busy writer can be large, and a 6 s drain must not turn
+                // into a collect per read cycle.
+                if last_epoch_bump.is_none_or(|t| t.elapsed() >= AUTO_EPOCH_BUMP_INTERVAL) {
+                    last_epoch_bump = Some(std::time::Instant::now());
+                    nexrade_core::alloc_purge::request_purge_on_threads();
+                }
+                if last_auto_purge.is_none_or(|t| t.elapsed() >= AUTO_PURGE_LOG_INTERVAL) {
+                    last_auto_purge = Some(std::time::Instant::now());
+                    info!(
+                        "allocator purge after expiry drain: {} keys freed this tick, RSS {} MB, live {} MB",
+                        freed,
+                        nexrade_core::resource::resident_set_size() / 1048576,
+                        db.store.estimated_memory_bytes() / 1048576
+                    );
                 }
             }
         }

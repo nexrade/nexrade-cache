@@ -1,5 +1,7 @@
 pub mod acl;
 
+pub mod alloc_purge;
+
 pub mod cluster;
 pub mod command;
 pub mod conn_registry;

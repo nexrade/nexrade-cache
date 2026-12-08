@@ -31,6 +31,57 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// 1.4.8: install the allocator-matching purge hook so `MEMORY PURGE` and
+// the background tick can release retained pages (churn reclaim — see
+// `nexrade-core/src/alloc_purge.rs`).
+#[cfg(all(windows, not(target_arch = "wasm32")))]
+fn install_purge_hook() {
+    fn purge_mimalloc() -> bool {
+        // `mi_collect(true)` walks every segment and decommits free
+        // pages — the mimalloc equivalent of Redis's jemalloc purge.
+        unsafe { libmimalloc_sys::mi_collect(true) };
+        true
+    }
+    let _ = nexrade_core::alloc_purge::set_allocator_purge(purge_mimalloc);
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+fn install_purge_hook() {
+    fn purge_jemalloc() -> bool {
+        // Same walk Redis's MEMORY PURGE performs: read the arena count,
+        // then ask each arena to drop its dirty pages via mallctl.
+        unsafe {
+            let mut narenas: libc::c_uint = 0;
+            let mut len = std::mem::size_of::<libc::c_uint>();
+            let rc = tikv_jemalloc_sys::mallctl(
+                b"arenas.narenas\0".as_ptr() as *const libc::c_char,
+                &mut narenas as *mut libc::c_uint as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            );
+            if rc != 0 {
+                return false;
+            }
+            for arena in 0..narenas {
+                let name = format!("arena.{arena}.purge\0");
+                tikv_jemalloc_sys::mallctl(
+                    name.as_ptr() as *const libc::c_char,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                );
+            }
+            true
+        }
+    }
+    let _ = nexrade_core::alloc_purge::set_allocator_purge(purge_jemalloc);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn install_purge_hook() {}
+
 #[cfg(windows)]
 mod windows_svc;
 
@@ -351,6 +402,10 @@ where
 {
     // Print banner
     print_banner(&config);
+
+    // Register the purge hook before any traffic: the allocator it
+    // targets is the one declared at the top of this file.
+    install_purge_hook();
 
     // Initialize the database
     let db = Db::new(config.clone());

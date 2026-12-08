@@ -264,6 +264,13 @@ impl Connection {
                 break;
             }
 
+            // 1.4.8: churn reclaim. mimalloc's `mi_collect` only frees the
+            // calling thread's heap, so purges must actually execute on the
+            // worker threads that own the dataset's allocations — this loop
+            // runs on every worker hosting connections and purges once per
+            // epoch (idle connections still see it via the 50ms wake arm).
+            nexrade_core::alloc_purge::thread_purge_if_due();
+
             // Read more data — with optional idle timeout. Also select on
             // the CLIENT TRACKING invalidation channel so pushes reach the
             // client promptly even while it's idle between requests,
