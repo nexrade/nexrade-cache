@@ -54,7 +54,7 @@ fn install_purge_hook() {
             let mut narenas: libc::c_uint = 0;
             let mut len = std::mem::size_of::<libc::c_uint>();
             let rc = tikv_jemalloc_sys::mallctl(
-                b"arenas.narenas\0".as_ptr() as *const libc::c_char,
+                c"arenas.narenas".as_ptr(),
                 &mut narenas as *mut libc::c_uint as *mut libc::c_void,
                 &mut len,
                 std::ptr::null_mut(),
