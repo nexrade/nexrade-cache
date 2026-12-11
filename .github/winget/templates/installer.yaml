@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: Nexrade.nexrade-cache
+PackageVersion: @@VERSION@@
+InstallerLocale: en-US
+InstallerType: wix
+Scope: machine
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+InstallerSwitches:
+  Silent: /quiet /norestart
+  SilentWithProgress: /passive /norestart
+UpgradeBehavior: install
+ReleaseDate: @@RELEASE_DATE@@
+Installers:
+@@INSTALLERS@@
+ManifestType: installer
+ManifestVersion: 1.6.0

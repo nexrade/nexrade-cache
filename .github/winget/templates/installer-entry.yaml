@@ -1,0 +1,10 @@
+- Architecture: @@ARCH@@
+  InstallerUrl: @@URL@@
+  InstallerSha256: @@SHA256@@
+  ProductCode: '@@PRODUCT_CODE@@'
+  AppsAndFeaturesEntries:
+  - DisplayName: nexrade-cache
+    Publisher: Nexrade
+    ProductCode: '@@PRODUCT_CODE@@'
+    UpgradeCode: '@@UPGRADE_CODE@@'
+

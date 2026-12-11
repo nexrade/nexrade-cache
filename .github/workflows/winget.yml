@@ -1,0 +1,121 @@
+name: Publish to winget
+
+# Submits a manifest pull request to microsoft/winget-pkgs for each new
+# release, so `winget install Nexrade.nexrade-cache` resolves to the
+# latest version.
+#
+# The first submission (adding the package) cannot be automated —
+# `wingetcreate update` requires the package to already exist in the
+# community repo. See .github/winget/submit-first.ps1 for that one-time
+# manual step; this workflow handles every version after it.
+
+on:
+  # The Release workflow is tag-triggered and publishes the MSIs this
+  # job downloads. Triggering on its completion (rather than on the tag
+  # push) guarantees the assets exist by the time we read them.
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+    branches: ["v*"]
+  # Manual run for backfilling or retrying a specific tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.4.9)"
+        required: true
+
+permissions:
+  contents: read
+
+# One PR per release tag. A re-run of the same tag would fail on the
+# winget-pkgs side anyway ("version already exists"); serialising runs
+# keeps retries orderly without cancelling an in-flight submission.
+concurrency:
+  group: winget-${{ github.event.inputs.tag || github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Submit winget manifest
+    runs-on: windows-latest
+    # workflow_run fires for completions on any branch and for failed
+    # runs too; only tag-named branches with a successful Release are
+    # publishable.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) {
+            # workflow_run gives the tag as the release branch name.
+            $tag = "${{ github.event.workflow_run.head_branch }}"
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Not a release tag: '$tag'"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$($tag.Substring(1))" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Check the token is configured
+        shell: pwsh
+        env:
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_CREATE_GITHUB_TOKEN)) {
+            throw 'The repository secret WINGET_CREATE_GITHUB_TOKEN is not set. Add a classic PAT with the public_repo scope as a repository secret and re-run this workflow.'
+          }
+
+      - name: Build and validate the manifests
+        shell: pwsh
+        run: |
+          ./.github/winget/build-manifest.ps1 -Version "${{ steps.tag.outputs.version }}" -Tag "${{ steps.tag.outputs.tag }}" -OutDir "$env:RUNNER_TEMP\winget" -Validate
+          # wingetcreate update re-downloads the installers and writes its
+          # own installer manifest; this step pre-validated the same URLs,
+          # hashes and product codes so a bad release fails here, not in
+          # a half-opened PR.
+
+      - name: Install wingetcreate
+        shell: pwsh
+        run: |
+          $wingetcreate = Get-Command wingetcreate -ErrorAction SilentlyContinue
+          if (-not $wingetcreate) {
+            # windows-latest ships winget; wingetcreate itself is a plain
+            # MSIX from the community source.
+            winget install --id Microsoft.WingetCreate --exact --silent `
+              --accept-source-agreements --accept-package-agreements
+          }
+          wingetcreate --version
+
+      - name: Submit manifest pull request
+        shell: pwsh
+        env:
+          # Passed through the environment rather than --token: command
+          # lines can end up in logs; the environment variable is the
+          # documented safe form.
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
+        run: |
+          $prTitle = "New version: Nexrade.nexrade-cache v${{ steps.tag.outputs.version }}"
+
+          # `update` pulls the existing manifest from winget-pkgs, replaces
+          # the installer entries with the ones from our URLs, and opens a
+          # PR with the result.
+          $x64Url = "https://github.com/nexrade/nexrade-cache/releases/download/${{ steps.tag.outputs.tag }}/nexrade-cache-${{ steps.tag.outputs.tag }}-x86_64.msi"
+          $arm64Url = "https://github.com/nexrade/nexrade-cache/releases/download/${{ steps.tag.outputs.tag }}/nexrade-cache-${{ steps.tag.outputs.tag }}-arm64.msi"
+
+          wingetcreate update Nexrade.nexrade-cache `
+            --urls $x64Url $arm64Url `
+            --version ${{ steps.tag.outputs.version }} `
+            --prtitle $prTitle `
+            --submit
+          if ($LASTEXITCODE -ne 0) {
+            throw "wingetcreate update failed with exit code $LASTEXITCODE"
+          }

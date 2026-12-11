@@ -51,6 +51,18 @@ Redis is great. But it ships without built-in observability, requires OpenSSL fo
 
 ## Installation
 
+**Windows (winget):**
+```powershell
+winget install Nexrade.nexrade-cache
+```
+Installs the MSI, adds `nexrade-cache` and `nexrade-cli` to `PATH`, and
+registers the nexrade-cache Windows service. The installer dialog asks for
+the port and whether to add a firewall exception.
+
+**Windows (MSI, from a GitHub release):** download
+`nexrade-cache-<version>-x86_64.msi` (or `-arm64.msi`) from the
+[releases page](https://github.com/nexrade/nexrade-cache/releases).
+
 **Pre-built binary (Linux / macOS / WSL):**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nexrade/nexrade-cache/main/install.sh | bash
